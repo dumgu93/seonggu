@@ -31,6 +31,40 @@ DONE_WORDS = ("확인완료", "확인되었", "확인됐", "확인했습니다",
 CHECKING_WORDS = ("확인후답변", "확인후회신")
 EXCLUDE_WORDS = ("확인되었는지", "확인됐는지", "확인되었나")
 
+# ----- 사고접수 시트 열 번호 (A=1). 시트에서 열 위치를 옮기면 여기 숫자만 맞추면 됨 -----
+ACC_COL = {
+    "요청일": 1, "주문번호": 2, "송장번호": 3, "요청내용": 4,
+    "상태": 5, "담당자": 6, "완료일": 7, "메시지ID": 9,
+    "사고카테고리": 10,   # J열 (신규)
+    "사고결과": 11,       # K열 (신규)
+}
+ACC_NEW_HEADERS = ("사고카테고리", "사고결과")
+_acc_headers_checked = False
+
+# 댓글에 '# 결과' 줄이 있으면 완료 처리까지 할지 여부
+RESULT_MEANS_DONE = True
+
+# 사고카테고리 분류 규칙: 제목에 키워드가 있으면 해당 카테고리 (위에서부터 먼저 걸리는 것 적용)
+# 키워드는 띄어쓰기 없이, 영문은 소문자로 작성. 어디에도 안 걸리면 제목(확인요청 제거)을 그대로 기록
+CATEGORY_RULES = [
+    ("출고 누락",     ["누락"]),
+    ("오출고",        ["오출고", "오배송", "과출고", "오부착"]),
+    ("분실",          ["분실", "무적화물"]),
+    ("파손",          ["파손"]),
+    ("CCTV/출고이력", ["cctv", "출고이력", "출고내역", "출고상품", "출고사실"]),
+    ("배송상태",      ["배송", "택배", "지연", "현위치", "흐름"]),
+]
+
+# 사고결과 표준 명칭: 띄어쓰기/하이픈이 달라도 여기 이름으로 통일 (목록에 없으면 입력 그대로)
+STANDARD_RESULTS = ["배송 중 파손", "정상 출고", "휴먼에러-부분출고"]
+
+# 이 상태인 행은 봇이 상태를 바꾸지 않음 (수동 지정 보호)
+PROTECTED_STATUS = ("미대상",)
+
+# 제목 끝의 '확인 요청 / 확인요청 / 요청 / 문의 / 부탁(드립니다)' 제거
+CATEGORY_TAIL = re.compile(
+    r"\s*(?:확\s*인\s*)?(?:요\s*청|부\s*탁|문\s*의)(?:\s*드\s*립\s*니\s*다)?\s*$")
+
 # ==========================================================
 # [반품] 4-반품 → Google Sheets(반품시트)
 # 시트 열: A요청일 B송장번호 C요청내용 D완료여부 E완료일
@@ -139,6 +173,74 @@ def extract_field(text, field_name):
 
 
 # ==========================================================
+# [사고접수] 카테고리/결과 추출
+# ==========================================================
+def _key(s):
+    """비교용 키: 띄어쓰기, 하이픈 등 제거"""
+    return re.sub(r"[\s\-_/·]", "", s or "")
+
+
+def _standardize(value, standards):
+    k = _key(value)
+    for s in standards:
+        if _key(s) == k:
+            return s
+    return value
+
+
+def _first_hash_line(text):
+    """'#'으로 시작하는 첫 줄의 # 뒤 내용"""
+    for line in text.split("\n"):
+        s = line.strip()
+        if s.startswith("#"):
+            return s.lstrip("#").strip()
+    return ""
+
+
+def categorize_title(title):
+    """제목 → 카테고리. 키워드 규칙 우선, 없으면 '확인요청' 떼고 그대로"""
+    title = (title or "").strip().lstrip("#").strip()
+    if not title:
+        return ""
+    k = _key(title).lower()
+    for cat, words in CATEGORY_RULES:
+        if any(w in k for w in words):
+            return cat
+    cat = CATEGORY_TAIL.sub("", title).strip()
+    return cat or title
+
+
+def extract_category(text):
+    """'#배송상태 확인 요청' → '배송상태', '#출고누락 확인요청' → '출고 누락'"""
+    return categorize_title(_first_hash_line(text))
+
+
+def extract_result(text):
+    """댓글의 '# 정상 출고' → '정상 출고' (# 줄이 없으면 빈 값)"""
+    res = _first_hash_line(text)
+    return _standardize(res, STANDARD_RESULTS) if res else ""
+
+
+def ensure_accident_headers(ws):
+    """J/K열 헤더가 비어 있으면 자동 입력 (열이 모자라면 추가)"""
+    global _acc_headers_checked
+    if _acc_headers_checked:
+        return
+    try:
+        need = max(ACC_COL.values())
+        if ws.col_count < need:
+            ws.add_cols(need - ws.col_count)
+        header = ws.row_values(1)
+        for name in ACC_NEW_HEADERS:
+            col = ACC_COL[name]
+            if len(header) < col or not str(header[col - 1]).strip():
+                ws.update_cell(1, col, name)
+    except Exception as e:
+        print(f"[사고] 헤더 확인 오류: {e}")
+    _acc_headers_checked = True
+
+
+# ==========================================================
 # [사고접수] 새 접수 → 행 추가 / 댓글 → 상태 업데이트
 # ==========================================================
 def handle_accident_message(event):
@@ -153,7 +255,9 @@ def handle_accident_message(event):
     order_no = extract_field(text, "주문번호") or ""
     invoice_no = extract_field(text, "송장번호") or ""
     req_content = extract_field(text, "요청내용") or ""
+    category = extract_category(text)
 
+    # D열(타이틀/요청내용): 기존과 동일하게 '[제목] 요청내용' 형태 유지
     if req_content:
         title_m = re.search(r"#\s*([^\n]+)", text)
         if title_m:
@@ -166,21 +270,25 @@ def handle_accident_message(event):
 
     req_date = datetime.fromtimestamp(float(ts), KST).strftime("%Y-%m-%d")
 
-    row = [
-        str(req_date),
-        str(order_no),
-        str(invoice_no),
-        str(req_content)[:500],
-        "미진행",
-        "심햇님,오태완",
-        "",
-        "",
-        "'" + str(ts),
-    ]
+    values = {
+        "요청일": req_date,
+        "주문번호": order_no,
+        "송장번호": invoice_no,
+        "요청내용": str(req_content)[:500],
+        "상태": "미진행",
+        "담당자": "심햇님,오태완",
+        "메시지ID": "'" + str(ts),
+        "사고카테고리": category,
+    }
+    row = [""] * max(ACC_COL.values())
+    for k, v in values.items():
+        row[ACC_COL[k] - 1] = str(v)
+
     try:
         ws = get_worksheet()
+        ensure_accident_headers(ws)
         ws.append_row(row, value_input_option="USER_ENTERED", table_range="A1")
-        print(f"[사고] 행 추가: [{order_no}] [{invoice_no}] {req_content[:30]}")
+        print(f"[사고] 행 추가: [{category}] [{order_no}] [{invoice_no}] {req_content[:30]}")
     except Exception as e:
         print(f"[사고] 행 추가 오류: {e}")
 
@@ -193,7 +301,8 @@ def handle_accident_reply(event):
 
     try:
         ws = get_worksheet()
-        id_column = ws.col_values(9)  # I열(메시지ID)
+        ensure_accident_headers(ws)
+        id_column = ws.col_values(ACC_COL["메시지ID"])
 
         target = str(thread_ts).split(".")[0]
         row = None
@@ -208,21 +317,33 @@ def handle_accident_reply(event):
             return
 
         if user in MANAGERS:
-            ws.update_cell(row, 6, MANAGERS[user])
+            ws.update_cell(row, ACC_COL["담당자"], MANAGERS[user])
+
+        # 사고결과: 댓글의 '# ○○○' 줄
+        result = extract_result(normalize(text))
+        if result:
+            ws.update_cell(row, ACC_COL["사고결과"], result)
+            print(f"[사고] {row}행 사고결과: {result}")
 
         norm = text.replace(" ", "")
         is_done = any(w in norm for w in DONE_WORDS) and not any(w in norm for w in EXCLUDE_WORDS)
+        is_done = is_done or (bool(result) and RESULT_MEANS_DONE)
         is_checking = any(w in norm for w in CHECKING_WORDS)
+
+        if (is_done or is_checking) and \
+                ws.cell(row, ACC_COL["상태"]).value in PROTECTED_STATUS:
+            print(f"[사고] {row}행 보호 상태 → 상태 변경 안 함")
+            return
 
         if is_done:
             done_date = datetime.fromtimestamp(float(reply_ts), KST).strftime("%Y-%m-%d")
-            ws.update_cell(row, 5, "완료")
-            ws.update_cell(row, 7, done_date)
+            ws.update_cell(row, ACC_COL["상태"], "완료")
+            ws.update_cell(row, ACC_COL["완료일"], done_date)
             print(f"[사고] {row}행 완료 처리")
         elif is_checking:
-            current = ws.cell(row, 5).value
+            current = ws.cell(row, ACC_COL["상태"]).value
             if current != "완료":
-                ws.update_cell(row, 5, "확인중")
+                ws.update_cell(row, ACC_COL["상태"], "확인중")
                 print(f"[사고] {row}행 확인중 처리")
     except Exception as e:
         print(f"[사고] 업데이트 오류: {e}")
@@ -588,6 +709,49 @@ def trigger_sort():
     t = threading.Thread(target=collect_and_sort, daemon=True)
     t.start()
     return "정렬 시작! 1~2분 후 캘린더 채널을 확인해주세요."
+
+
+def backfill_accident_categories():
+    """기존 행 중 사고카테고리(J열)가 빈 행만 D열 '[제목]'에서 채움 (한 번에 일괄 업데이트)"""
+    try:
+        ws = get_worksheet()
+        ensure_accident_headers(ws)
+        d_col = ws.col_values(ACC_COL["요청내용"])
+        j_col = ws.col_values(ACC_COL["사고카테고리"])
+        n = len(d_col)
+        j_col += [""] * (n - len(j_col))
+
+        out, filled = [], 0
+        for i in range(1, n):  # 1행(헤더) 제외
+            cur = j_col[i]
+            if not str(cur).strip():
+                d = str(d_col[i] or "").strip()
+                m = re.match(r"\[([^\]]+)\]", d)
+                if m:
+                    title = m.group(1)
+                elif d.startswith("#"):
+                    # '#출고누락 확인요청 주문번호: ...'처럼 본문과 붙은 경우 '요청/공유'까지만 제목으로
+                    t = re.match(r"#+\s*(.{1,30}?(?:요\s*청|공\s*유))", d)
+                    title = t.group(1) if t else d.lstrip("#")[:20]
+                else:
+                    title = ""
+                cur = categorize_title(title)
+                if cur:
+                    filled += 1
+            out.append([cur])
+
+        if out:
+            col = gspread.utils.rowcol_to_a1(1, ACC_COL["사고카테고리"])[:-1]
+            ws.update(range_name=f"{col}2:{col}{n}", values=out)
+        print(f"[사고] 카테고리 백필 완료: {filled}건")
+    except Exception as e:
+        print(f"[사고] 카테고리 백필 오류: {e}")
+
+
+@app.route("/backfill-accident", methods=["GET"])
+def backfill_accident():
+    threading.Thread(target=backfill_accident_categories, daemon=True).start()
+    return "사고카테고리 백필 시작! 잠시 후 시트 J열을 확인해주세요."
 
 
 @app.route("/ping", methods=["GET"])
